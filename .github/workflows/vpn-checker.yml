@@ -8,34 +8,62 @@ on:
     branches:
       - main
 
+permissions:
+  contents: write
+
+concurrency:
+  group: vpn-parser
+  cancel-in-progress: false
+
 jobs:
-  check-vpn:
+  update:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    
+    timeout-minutes: 20
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-    
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install requests python-dotenv
-    
-    - name: Run VPN checker
-      run: python vpn_checker.py
-      continue-on-error: true
-    
-    - name: Commit and push
-      run: |
-        git config --local user.email "action@github.com"
-        git config --local user.name "GitHub Action"
-        git add FREE-VPN-FROM-KIRILL.json
-        git diff --staged --quiet || (git commit -m "Update VPN keys $(date -u '+%Y-%m-%d %H:%M:%S')" && git push)
-      continue-on-error: true
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run parser
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PINNED_KEYS: ${{ secrets.PINNED_KEYS }}
+          ENABLE_TCP_CHECK: ${{ vars.ENABLE_TCP_CHECK || 'true' }}
+          MIN_SERVERS: ${{ vars.MIN_SERVERS || '20' }}
+          SUB_TITLE: ${{ vars.SUB_TITLE }}
+          SUB_ANNOUNCE: ${{ vars.SUB_ANNOUNCE }}
+          SUB_SUPPORT_URL: ${{ vars.SUB_SUPPORT_URL }}
+          SUB_UPDATE_INTERVAL: ${{ vars.SUB_UPDATE_INTERVAL || '3' }}
+          BYPASS_KEYWORDS: ${{ vars.BYPASS_KEYWORDS }}
+          BYPASS_TITLE: ${{ vars.BYPASS_TITLE }}
+          BYPASS_MAX_GROUPS: ${{ vars.BYPASS_MAX_GROUPS }}
+        run: python vpn_checker.py
+
+      - name: Commit if changed
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add FREE-VPN-FROM-KIRILL.json sub.txt
+          if git diff --cached --quiet; then
+            echo "No changes"
+            exit 0
+          fi
+          git commit -m "Update subscription $(date -u '+%Y-%m-%d %H:%M UTC')"
+          git pull --rebase --autostash
+          git push
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: logs/
+          retention-days: 3
+          if-no-files-found: ignore
