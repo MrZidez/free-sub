@@ -2,7 +2,9 @@
 """
 VPN Parser & Country Grouper for Happ / INCY (Xray-core)  —  v6
 Supports: VLESS, VMess, Trojan, Hysteria2 (hysteria2:// / hy2://)
-Output: list of Xray JSON configs (one per country group)
+Outputs:
+  OUTPUT_FILE     — Xray JSON array (one profile per country group, leastPing balancer)
+  URI_OUTPUT_FILE — plain URI list with Happ '#profile-title' / '#announce' meta lines
 """
 
 from __future__ import annotations
@@ -90,6 +92,16 @@ class Config:
     tg_chat_id: str
     tg_on_success: bool
     tg_on_error: bool
+    uri_output_file: str
+    pinned_keys_env: str
+    sub_title: str
+    sub_update_interval: int
+    sub_support_url: str
+    sub_web_url: str
+    sub_announce: str
+    bypass_keywords: Tuple[str, ...]
+    bypass_title: str
+    bypass_max_groups: int
 
     @property
     def tg_enabled(self) -> bool:
@@ -130,7 +142,36 @@ def load_config() -> Config:
         tg_chat_id=_env("TG_CHAT_ID", ""),
         tg_on_success=_env("TG_NOTIFY_ON_SUCCESS", True),
         tg_on_error=_env("TG_NOTIFY_ON_ERROR", True),
+        uri_output_file=_env("URI_OUTPUT_FILE", "sub.txt"),
+        pinned_keys_env=_env("PINNED_KEYS", ""),
+        sub_title=_env("SUB_TITLE", "FREE VPN | Kirill")[:25],
+        sub_update_interval=max(1, _env("SUB_UPDATE_INTERVAL", 3)),
+        sub_support_url=_env("SUB_SUPPORT_URL", "https://t.me/TourFromKirill"),
+        sub_web_url=_env("SUB_WEB_URL", ""),
+        sub_announce=_env("SUB_ANNOUNCE", "")[:200],
+        bypass_keywords=tuple(
+            k.strip() for k in _env("BYPASS_KEYWORDS", DEFAULT_BYPASS_KEYWORDS).split(",") if k.strip()
+        ),
+        bypass_title=_env("BYPASS_TITLE", "Обходы"),
+        bypass_max_groups=max(1, _env("BYPASS_MAX_GROUPS", 5)),
     )
+
+
+DEFAULT_BYPASS_KEYWORDS = (
+    "обход,бс,обход глушилок,белые списки,белый список,lte,cidr,все операторы,white list,whitelist,wl"
+)
+
+
+def build_bypass_regex(keywords: Iterable[str]) -> Optional[re.Pattern]:
+    """Case-insensitive match on word start. Short keywords (бс, lte, wl) must be whole words,
+    longer ones also match word forms: 'обход' -> 'Обходы', 'обходной'."""
+    parts = []
+    for kw in sorted({k.lower() for k in keywords}, key=len, reverse=True):
+        esc = re.escape(kw).replace(r"\ ", r"[\s_\-]+")
+        parts.append(esc + (r"(?![^\W_])" if len(kw) <= 3 else ""))
+    if not parts:
+        return None
+    return re.compile(r"(?<![^\W_])(?:" + "|".join(parts) + ")", re.IGNORECASE)
 
 
 def setup_logging(cfg: Config) -> None:
@@ -234,12 +275,20 @@ class Server:
     remark: str
     outbound: Dict[str, Any]
     country: Optional[str] = None
+    bypass: bool = False
     fingerprint: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         self.fingerprint = hashlib.sha1(
             json.dumps(self.outbound, sort_keys=True).encode(), usedforsecurity=False
         ).hexdigest()
+
+    def renamed_uri(self, name: str) -> str:
+        if self.proto == "vmess":
+            data = json.loads(_b64decode(self.raw[len("vmess://"):].split("#", 1)[0]).decode("utf-8"))
+            data["ps"] = name
+            return "vmess://" + base64.b64encode(json.dumps(data, ensure_ascii=False).encode()).decode()
+        return self.raw.split("#", 1)[0] + "#" + urllib.parse.quote(name)
 
 
 def _b64decode(data: str) -> bytes:
@@ -451,7 +500,7 @@ PARSERS = {
 }
 
 
-def parse_key(raw: str) -> Optional[Server]:
+def parse_key(raw: str, bypass_re: Optional[re.Pattern] = None) -> Optional[Server]:
     raw = raw.strip()
     scheme, sep, _ = raw.partition("://")
     parser = PARSERS.get(scheme.lower()) if sep else None
@@ -465,6 +514,7 @@ def parse_key(raw: str) -> Optional[Server]:
     if not srv or is_bad_host(srv.host):
         return None
     srv.country = detect_country(srv.remark, srv.host)
+    srv.bypass = bool(bypass_re and bypass_re.search(srv.remark))
     return srv
 
 
@@ -715,29 +765,54 @@ def run(cfg: Config) -> Tuple[int, str]:
                 errors += 1
                 logger.error("  [%d/%d] FAIL %s: %s", i, len(urls), url[:60], e)
 
-    parsed = [s for s in map(parse_key, raw_keys) if s]
-    no_country = sum(1 for s in parsed if not s.country)
-    servers = [s for s in parsed if s.country]
-    logger.info("Raw: %d | parsed: %d | no country: %d", len(raw_keys), len(parsed), no_country)
+    bypass_re = build_bypass_regex(cfg.bypass_keywords)
+    parsed = [s for s in (parse_key(k, bypass_re) for k in raw_keys) if s]
+    # Bypass keys often have no flag in the name, so they don't need a country.
+    servers = [s for s in parsed if s.country or s.bypass]
+    logger.info("Raw: %d | parsed: %d | bypass: %d | dropped (no country): %d",
+                len(raw_keys), len(parsed), sum(s.bypass for s in parsed), len(parsed) - len(servers))
 
     if cfg.dedup:
         unique: Dict[str, Server] = {}
         for s in servers:
-            unique.setdefault(s.fingerprint, s)
+            prev = unique.get(s.fingerprint)
+            # Same server listed both as bypass and as a country: the bypass copy wins.
+            if prev is None or (s.bypass and not prev.bypass):
+                unique[s.fingerprint] = s
         logger.info("Dedup: removed %d", len(servers) - len(unique))
         servers = list(unique.values())
 
     if cfg.tcp_check:
         servers = filter_alive(cfg, servers)
 
+    bypass = [s for s in servers if s.bypass]
     by_country: Dict[str, List[Server]] = {}
     for s in servers:
-        by_country.setdefault(s.country, []).append(s)  # type: ignore[arg-type]
+        if not s.bypass:
+            by_country.setdefault(s.country, []).append(s)  # type: ignore[arg-type]
 
     output: List[Dict[str, Any]] = []
-    pinned = [s for s in map(parse_key_pinned, load_sources(cfg.pinned_keys_file, required=False)) if s]
+    uri_lines: List[str] = []
+    pinned_raw = re.split(r"\s+", cfg.pinned_keys_env.strip()) if cfg.pinned_keys_env.strip() else []
+    pinned_raw += load_sources(cfg.pinned_keys_file, required=False)
+    pinned = [s for s in map(parse_key_pinned, dict.fromkeys(pinned_raw)) if s]
     if pinned:
         output.append(build_profile(cfg, f"{cfg.pinned_remark}{cfg.remark_suffix}", pinned))
+        uri_lines += [s.renamed_uri(f"{cfg.pinned_remark} {i}") for i, s in enumerate(pinned, 1)]
+
+    country_stats: List[Tuple[str, int, int]] = []
+    if bypass:
+        groups = list(chunk(bypass, cfg.max_keys_per_group, cfg.bypass_max_groups))
+        for gi, group in enumerate(groups, 1):
+            suffix = f" #{gi}" if len(groups) > 1 else ""
+            output.append(build_profile(cfg, f"{cfg.bypass_title}{suffix}{cfg.remark_suffix}", group))
+        used = [s for g in groups for s in g]
+        uri_lines += [
+            s.renamed_uri(f"{code_to_flag(s.country) + ' ' if s.country else ''}{cfg.bypass_title} {i}")
+            for i, s in enumerate(used, 1)
+        ]
+        country_stats.append((cfg.bypass_title, len(bypass), len(groups)))
+        logger.info("  %s: %d servers, %d profiles", cfg.bypass_title, len(bypass), len(groups))
 
     for code in sorted(by_country, key=lambda c: (-len(by_country[c]), c)):
         keys = by_country[code]
@@ -746,6 +821,9 @@ def run(cfg: Config) -> Tuple[int, str]:
         for gi, group in enumerate(groups, 1):
             suffix = f" #{gi}" if len(groups) > 1 else ""
             output.append(build_profile(cfg, f"{name}{suffix}{cfg.remark_suffix}", group))
+        used = [s for g in groups for s in g]
+        uri_lines += [s.renamed_uri(f"{name} {i}") for i, s in enumerate(used, 1)]
+        country_stats.append((name, len(keys), len(groups)))
         logger.info("  %s: %d servers, %d profiles", name, len(keys), len(groups))
 
     scraped_servers = sum(len(p["outbounds"]) - len(EXTRA_OUTBOUNDS) for p in output) - len(pinned)
@@ -755,19 +833,55 @@ def run(cfg: Config) -> Tuple[int, str]:
     out = Path(cfg.output_file)
     content = json.dumps(output, ensure_ascii=False,
                          **({"separators": (",", ":")} if cfg.compress_output else {"indent": 2}))
-    atomic_write(out, content)
+    atomic_write(out, content + "\n")
+    if cfg.uri_output_file:
+        atomic_write(Path(cfg.uri_output_file), "\n".join(happ_meta_lines(cfg) + uri_lines) + "\n")
     elapsed = time.time() - start
     logger.info("Saved %d profiles / %d servers to %s (%d bytes) in %.1fs",
                 len(output), scraped_servers, out, out.stat().st_size, elapsed)
+    write_github_summary(len(urls), errors, scraped_servers, len(output), country_stats, elapsed)
 
     status = "OK" if errors == 0 else f"Partial ({errors} errors)"
     send_telegram(cfg, (
         f"<b>VPN Parser</b>\n{status}\n\n"
-        f"Sources: {len(urls)}\nServers: {scraped_servers}\nCountries: {len(by_country)}\n"
+        f"Sources: {len(urls)}\nServers: {scraped_servers}\nBypass: {len(bypass)}\n"
+        f"Countries: {len(by_country)}\n"
         f"Profiles: {len(output)}\nErrors: {errors}\n\n"
         f"{elapsed:.1f}s · {datetime.now():%Y-%m-%d %H:%M:%S}"
     ), is_error=errors > 0)
     return 0, "ok"
+
+
+def happ_meta_lines(cfg: Config) -> List[str]:
+    """Happ reads '#key: value' lines from the subscription body (GitHub raw can't send custom headers)."""
+    lines = [f"#profile-title: {cfg.sub_title}", f"#profile-update-interval: {cfg.sub_update_interval}"]
+    if cfg.sub_support_url:
+        lines.append(f"#support-url: {cfg.sub_support_url}")
+    if cfg.sub_web_url:
+        lines.append(f"#profile-web-page-url: {cfg.sub_web_url}")
+    if cfg.sub_announce:
+        # base64 keeps emoji/newlines intact
+        lines.append("#announce: base64:" + base64.b64encode(cfg.sub_announce.encode()).decode())
+    return lines
+
+
+def write_github_summary(sources: int, errors: int, servers: int, profiles: int,
+                         stats: List[Tuple[str, int, int]], elapsed: float) -> None:
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    rows = "\n".join(f"| {n} | {c} | {g} |" for n, c, g in stats)
+    md = (
+        f"### VPN Parser\n\n"
+        f"Sources: **{sources}** (errors: {errors}) · Servers: **{servers}** · "
+        f"Profiles: **{profiles}** · {elapsed:.1f}s\n\n"
+        f"| Country | Servers | Profiles |\n|---|---|---|\n{rows}\n"
+    )
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(md)
+    except OSError:
+        pass
 
 
 def parse_key_pinned(raw: str) -> Optional[Server]:
