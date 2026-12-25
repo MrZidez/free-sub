@@ -116,11 +116,11 @@ def load_config() -> Config:
         output_file=_env("OUTPUT_FILE", "FREE-VPN-FROM-KIRILL.json"),
         pinned_keys_file=_env("PINNED_KEYS_FILE", "pinned_keys"),
         pinned_remark=_env("PINNED_REMARK", "Telegram"),
-        remark_suffix=_env("REMARK_SUFFIX", " | @TourFromKirill"),
+        remark_suffix=_env("REMARK_SUFFIX", " 👍 "), """ | @TourFromKirill """
         max_keys_per_group=max(1, _env("MAX_KEYS_PER_GROUP", 8)),
         max_groups_per_country=max(1, _env("MAX_GROUPS_PER_COUNTRY", 5)),
         timeout=_env("TIMEOUT", 15.0),
-        max_workers=max(1, _env("MAX_WORKERS", 10)),
+        max_workers=max(1, _env("MAX_WORKERS", 100)),
         max_response_bytes=_env("MAX_RESPONSE_MB", 20) * 1024 * 1024,
         cache_enabled=_env("CACHE_ENABLED", False),
         cache_ttl=_env("CACHE_TTL", 3600),
@@ -153,7 +153,7 @@ def load_config() -> Config:
             k.strip() for k in _env("BYPASS_KEYWORDS", DEFAULT_BYPASS_KEYWORDS).split(",") if k.strip()
         ),
         bypass_title=_env("BYPASS_TITLE", "Обходы"),
-        bypass_max_groups=max(1, _env("BYPASS_MAX_GROUPS", 5)),
+        bypass_max_groups=max(1, _env("BYPASS_MAX_GROUPS", 2)),
     )
 
 
