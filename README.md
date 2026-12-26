@@ -57,9 +57,9 @@ pip install -r requirements.txt
 
 ```txt
 # Мои источники
-https://gitlab.com/zieng2/wl/raw/main/vless_universal.txt
-https://storage.yandexcloud.net/mystorage123/whitelist.txt
-https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/Vless-Reality-White-Lists-Rus-Mobile.txt
+https://gitlab.com/....
+https://storage.yandexcloud.net/....
+https://raw.githubusercontent.com/....
 ```
 
 > 💡 Каждая ссылка на новой строке. Строки начинающиеся с `#` игнорируются.
